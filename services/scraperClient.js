@@ -61,6 +61,18 @@ async function checkScraperHealth() {
     }
 }
 
+async function requestSelectorProbe({ url, siteSettings, titleSelectors }) {
+    const response = await axios.post(
+        `${SCRAPER_BASE}/probe`,
+        { url, siteSettings, titleSelectors },
+        {
+            timeout: Number(process.env.SCRAPER_PROBE_TIMEOUT_MS || 90000),
+            headers: { 'Content-Type': 'application/json' }
+        }
+    );
+    return response.data;
+}
+
 async function requestLiveScrape({ targetSite, ean, siteSettings, sourceProductName }) {
     const response = await axios.post(
         SCRAPER_URL,
@@ -88,5 +100,6 @@ module.exports = {
     SCRAPER_TIMEOUT_MS,
     formatScraperError,
     checkScraperHealth,
-    requestLiveScrape
+    requestLiveScrape,
+    requestSelectorProbe
 };

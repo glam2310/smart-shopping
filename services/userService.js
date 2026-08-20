@@ -8,7 +8,7 @@ async function ensureUser(pool, { installationId, extensionVersion, locale, plat
             locale            = COALESCE(EXCLUDED.locale, users.locale),
             platform          = COALESCE(EXCLUDED.platform, users.platform),
             timezone          = COALESCE(EXCLUDED.timezone, users.timezone)
-         RETURNING id`,
+         RETURNING id, email, is_admin, registered_at`,
         [
             installationId,
             extensionVersion || null,
@@ -17,7 +17,7 @@ async function ensureUser(pool, { installationId, extensionVersion, locale, plat
             timezone || null
         ]
     );
-    return rows[0].id;
+    return rows[0];
 }
 
 module.exports = { ensureUser };

@@ -1,30 +1,59 @@
 const express = require('express');
 const puppeteer = require('puppeteer-core');
 const { Cluster } = require('puppeteer-cluster');
-
 const app = express();
 app.use(express.json());
 
 const PORT = 3001;
 const CHROME_PATH = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-const MAX_CONCURRENCY = Number(process.env.SCRAPER_MAX_CONCURRENCY || 3);
+const MAX_CONCURRENCY = Number(process.env.SCRAPER_MAX_CONCURRENCY || 6);
 const CLUSTER_TASK_TIMEOUT_MS = Number(process.env.SCRAPER_TASK_TIMEOUT_MS || 120000);
 
 let clusterInstance = null;
 let clusterInitPromise = null;
 
 const DEFAULT_SCRAPE = {
+    // renderDelay is a *ceiling* on how long we wait for content to appear,
+    // not a fixed delay — pollForState returns as soon as the page is usable.
     renderDelay: 3500,
     maxPrice: 9999,
     waitUntil: 'domcontentloaded',
-    searchWaitTimeout: 12000,
+    searchWaitTimeout: 5000,
+    // Extra grace for a price to hydrate once we know we are on a product page.
+    priceSettleMs: 2500,
+    // Per-link ceiling while walking search results looking for the EAN.
+    eanSettleMs: 1200,
+    // Hard budget for one site so a slow retailer cannot stall the whole compare.
+    siteBudgetMs: 15000,
+    pollIntervalMs: 200,
     headless: true,
     launchArgs: [
         '--no-sandbox',
         '--disable-setuid-sandbox',
         '--disable-blink-features=AutomationControlled'
     ],
-    blockResources: ['image', 'font'],
+    blockResources: ['image', 'font', 'media'],
+    // Third-party tags that add seconds of load time and never carry price data.
+    blockUrlPatterns: [
+        'googletagmanager.com',
+        'google-analytics.com',
+        'googlesyndication.com',
+        'doubleclick.net',
+        'facebook.net',
+        'facebook.com/tr',
+        'hotjar.com',
+        'clarity.ms',
+        'criteo.',
+        'taboola.com',
+        'outbrain.com',
+        'tiktok.com',
+        'bat.bing.com',
+        'newrelic.com',
+        'nr-data.net',
+        'segment.io',
+        'sentry.io',
+        'yandex.ru'
+    ],
     extraHeaders: {
         'Accept-Language': 'he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8'
@@ -46,7 +75,7 @@ const DEFAULT_SCRAPE = {
             'li.item',
             'article'
         ],
-        singleResultFallback: true
+        singleResultFallback: false
     }
 };
 
@@ -184,12 +213,17 @@ function resolveScrapeConfig(siteSettings) {
         waitForSelector: scrape.waitForSelector || null,
         searchWaitForSelector,
         searchWaitTimeout: scrape.searchWaitTimeout ?? DEFAULT_SCRAPE.searchWaitTimeout,
+        priceSettleMs: scrape.priceSettleMs ?? DEFAULT_SCRAPE.priceSettleMs,
+        eanSettleMs: scrape.eanSettleMs ?? DEFAULT_SCRAPE.eanSettleMs,
+        siteBudgetMs: scrape.siteBudgetMs ?? DEFAULT_SCRAPE.siteBudgetMs,
+        pollIntervalMs: scrape.pollIntervalMs ?? DEFAULT_SCRAPE.pollIntervalMs,
         waitUntil: scrape.waitUntil || DEFAULT_SCRAPE.waitUntil,
         headless: scrape.headless ?? DEFAULT_SCRAPE.headless,
         launchArgs: scrape.launchArgs || DEFAULT_SCRAPE.launchArgs,
         ignoreDefaultArgs: scrape.ignoreDefaultArgs || null,
         userDataDir: scrape.userDataDir || null,
         blockResources: scrape.blockResources || DEFAULT_SCRAPE.blockResources,
+        blockUrlPatterns: scrape.blockUrlPatterns || DEFAULT_SCRAPE.blockUrlPatterns,
         extraHeaders: { ...DEFAULT_SCRAPE.extraHeaders, ...(scrape.extraHeaders || {}) },
         maxPrice: scrape.maxPrice ?? DEFAULT_SCRAPE.maxPrice,
         searchPageHints: scrape.searchPageHints || DEFAULT_SCRAPE.searchPageHints,
@@ -437,10 +471,38 @@ async function extractEanOnPage(page, eanExtraction) {
 async function verifyEanOnPage(page, ean) {
     const found = await page.evaluate((targetEan) => {
         const html = document.documentElement.innerHTML;
-        const exact = new RegExp(`"(?:barcode|sku)"\\s*:\\s*"${targetEan}"`, 'i');
-        return exact.test(html);
+        const escaped = String(targetEan).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const exact = new RegExp(`"(?:barcode|sku|gtin13|gtin|ean)"\\s*:\\s*"${escaped}"`, 'i');
+        if (exact.test(html)) return true;
+        const labeled = new RegExp(`(?:ברקוד|barcode|ean|gtin)[^\\d]{0,40}${escaped}(?!\\d)`, 'i');
+        return labeled.test(html);
     }, ean);
     return found;
+}
+
+async function confirmProductIdentity(page, ean, sourceProductName, scrapeConfig, siteSettings) {
+    let pageEan = null;
+    try {
+        pageEan = await extractEanOnPage(page, siteSettings.eanExtraction);
+    } catch (_) { /* fall through to HTML scan */ }
+
+    if (pageEan && pageEan === ean) {
+        return { ok: true, via: 'ean' };
+    }
+    if (await verifyEanOnPage(page, ean)) {
+        return { ok: true, via: 'ean-html' };
+    }
+
+    const nameConfig = scrapeConfig.productNameVerification;
+    if (nameConfig?.enabled && sourceProductName) {
+        const nameCheck = await verifyProductNameOnPage(page, sourceProductName, nameConfig);
+        if (nameCheck.pass && !nameCheck.skipped) {
+            return { ok: true, via: 'name', score: nameCheck.score };
+        }
+        return { ok: false, via: 'name', score: nameCheck.score };
+    }
+
+    return { ok: false, via: 'none' };
 }
 
 async function prioritizeLinksBySearchMatch(page, links, ean, sourceProductName, nameConfig) {
@@ -527,7 +589,72 @@ async function prioritizeLinksBySearchMatch(page, links, ean, sourceProductName,
     }, links, ean, sourceTokens, nameConfig?.searchCardTitleSelectors || [], nameConfig?.minMatchingTokens ?? 2);
 }
 
-async function tryProductLinksByEan(page, ean, scrapeConfig, siteSettings, siteLabel, preCollectedLinks, sourceProductName) {
+function hasUsablePrice(state) {
+    return Boolean(state && state.price > 0);
+}
+
+function isProductPageReady(state) {
+    return hasUsablePrice(state);
+}
+
+function isSearchPageReady(state) {
+    if (!state) return false;
+    if (state.onProduct) return hasUsablePrice(state);
+    return Boolean(state.productLink) || state.searchResultCount > 0;
+}
+
+/**
+ * Polls the page until `isReady` passes, treating `maxWaitMs` as a ceiling
+ * instead of a fixed delay. Most pages are usable long before the ceiling,
+ * which is where the bulk of the old per-navigation wait time went.
+ */
+async function pollForState(page, ean, scrapeConfig, { maxWaitMs, isReady }) {
+    const deadline = Date.now() + Math.max(0, maxWaitMs);
+    const interval = scrapeConfig.pollIntervalMs || 200;
+    let state = null;
+    let lastError = null;
+
+    while (Date.now() < deadline) {
+        try {
+            state = await extractFromPage(page, ean, scrapeConfig);
+            lastError = null;
+            if (isReady(state)) return state;
+        } catch (err) {
+            lastError = err;
+        }
+
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await sleep(Math.min(interval, remaining));
+    }
+
+    if (state) return state;
+    if (lastError) throw lastError;
+    return extractFromPage(page, ean, scrapeConfig);
+}
+
+async function waitForEanMatch(page, ean, siteSettings, scrapeConfig) {
+    const deadline = Date.now() + Math.max(0, scrapeConfig.eanSettleMs);
+    const interval = scrapeConfig.pollIntervalMs || 200;
+
+    while (Date.now() < deadline) {
+        try {
+            const pageEan = await extractEanOnPage(page, siteSettings.eanExtraction);
+            if (pageEan === ean) return true;
+            if (await verifyEanOnPage(page, ean)) return true;
+        } catch (_) {
+            // page is mid-navigation — retry until the ceiling
+        }
+
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await sleep(Math.min(interval, remaining));
+    }
+
+    return false;
+}
+
+async function tryProductLinksByEan(page, ean, scrapeConfig, siteSettings, siteLabel, preCollectedLinks, sourceProductName, deadlineAt = Infinity) {
     const nav = scrapeConfig.navigation || {};
     const rawLinks = preCollectedLinks || await collectProductLinks(page, scrapeConfig);
     const links = await prioritizeLinksBySearchMatch(
@@ -544,12 +671,15 @@ async function tryProductLinksByEan(page, ean, scrapeConfig, siteSettings, siteL
     });
 
     for (const link of links.slice(0, maxAttempts)) {
+        if (Date.now() >= deadlineAt) {
+            log('WARN', 'Product link walk stopped: site budget exhausted', { siteLabel, ean });
+            break;
+        }
+
         try {
             await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 45000 });
-            await sleep(scrapeConfig.renderDelay);
 
-            const pageEan = await extractEanOnPage(page, siteSettings.eanExtraction);
-            const htmlMatch = pageEan === ean || await verifyEanOnPage(page, ean);
+            const htmlMatch = await waitForEanMatch(page, ean, siteSettings, scrapeConfig);
             if (!htmlMatch) continue;
 
             const nameConfig = scrapeConfig.productNameVerification;
@@ -572,7 +702,10 @@ async function tryProductLinksByEan(page, ean, scrapeConfig, siteSettings, siteL
             }
 
             log('INFO', 'EAN verified on product page', { siteLabel, ean, productUrl: link });
-            return extractFromPage(page, ean, scrapeConfig);
+            return pollForState(page, ean, scrapeConfig, {
+                maxWaitMs: scrapeConfig.priceSettleMs,
+                isReady: isProductPageReady
+            });
         } catch (err) {
             log('WARN', 'Product link attempt failed', { siteLabel, link, error: err.message });
         }
@@ -1047,11 +1180,20 @@ async function preparePage(page, scrapeConfig) {
     });
 
     const blockResources = scrapeConfig.blockResources || [];
-    if (blockResources.length) {
+    const blockUrlPatterns = scrapeConfig.blockUrlPatterns || [];
+    if (blockResources.length || blockUrlPatterns.length) {
         await page.setRequestInterception(true);
         page.on('request', (req) => {
-            if (blockResources.includes(req.resourceType())) req.abort();
-            else req.continue();
+            if (blockResources.includes(req.resourceType())) {
+                req.abort();
+                return;
+            }
+            const url = req.url();
+            if (blockUrlPatterns.some(pattern => url.includes(pattern))) {
+                req.abort();
+                return;
+            }
+            req.continue();
         });
     }
 }
@@ -1076,6 +1218,9 @@ async function initCluster() {
         });
 
         await cluster.task(async ({ page, data }) => {
+            if (data.mode === 'probe') {
+                return probeWithPage(page, data);
+            }
             const { targetSite, ean, siteSettings, sourceProductName } = data;
             const scrapeConfig = resolveScrapeConfig(siteSettings);
             await preparePage(page, scrapeConfig);
@@ -1097,6 +1242,8 @@ async function initCluster() {
 
 async function scrapeWithPage(page, targetSite, ean, siteSettings, sourceProductName, scrapeConfig) {
     const siteLabel = siteSettings.displayName || siteSettings.name || targetSite;
+    const startedAt = Date.now();
+    const siteDeadlineAt = startedAt + scrapeConfig.siteBudgetMs;
 
     const searchUrl = siteSettings.searchUrlPattern.replace('{{ean}}', encodeURIComponent(ean));
         log('INFO', 'Navigate search URL', { searchUrl });
@@ -1108,8 +1255,7 @@ async function scrapeWithPage(page, targetSite, ean, siteSettings, sourceProduct
         const searchStatus = searchResponse ? searchResponse.status() : null;
         log('INFO', 'Search page response', { searchUrl, status: searchStatus });
 
-        // Wait for product links to actually render (client-side rendered sites)
-        // before relying on the fixed render delay.
+        // Wait for product links to actually render (client-side rendered sites).
         if (scrapeConfig.searchWaitForSelector) {
             try {
                 await page.waitForSelector(scrapeConfig.searchWaitForSelector, {
@@ -1126,11 +1272,14 @@ async function scrapeWithPage(page, targetSite, ean, siteSettings, sourceProduct
                 });
             }
         }
-        await sleep(scrapeConfig.renderDelay);
 
-        let state = await extractFromPage(page, ean, scrapeConfig);
+        let state = await pollForState(page, ean, scrapeConfig, {
+            maxWaitMs: scrapeConfig.renderDelay,
+            isReady: isSearchPageReady
+        });
 
         log('INFO', 'After search page', {
+            elapsedMs: Date.now() - startedAt,
             site: targetSite,
             siteLabel,
             ean,
@@ -1152,13 +1301,16 @@ async function scrapeWithPage(page, targetSite, ean, siteSettings, sourceProduct
                     searchResultCount: state.searchResultCount
                 });
                 await page.goto(state.productLink, { waitUntil: 'domcontentloaded', timeout: 45000 });
-                await sleep(scrapeConfig.renderDelay);
-                state = await extractFromPage(page, ean, scrapeConfig);
+                state = await pollForState(page, ean, scrapeConfig, {
+                    maxWaitMs: scrapeConfig.renderDelay,
+                    isReady: isProductPageReady
+                });
             } else if (scrapeConfig.navigation.tryProductLinks && state.searchResultCount > 0) {
                 const searchLinks = await collectProductLinks(page, scrapeConfig);
 
                 const verified = await tryProductLinksByEan(
-                    page, ean, scrapeConfig, siteSettings, siteLabel, searchLinks, sourceProductName
+                    page, ean, scrapeConfig, siteSettings, siteLabel, searchLinks, sourceProductName,
+                    siteDeadlineAt
                 );
 
                 if (verified) {
@@ -1172,8 +1324,10 @@ async function scrapeWithPage(page, targetSite, ean, siteSettings, sourceProduct
                         searchResultCount: state.searchResultCount
                     });
                     await page.goto(firstResult, { waitUntil: 'domcontentloaded', timeout: 45000 });
-                    await sleep(scrapeConfig.renderDelay);
-                    state = await extractFromPage(page, ean, scrapeConfig);
+                    state = await pollForState(page, ean, scrapeConfig, {
+                        maxWaitMs: scrapeConfig.renderDelay,
+                        isReady: isProductPageReady
+                    });
 
                     const confirmedEan = await verifyEanOnPage(page, ean);
                     const confirmedName = await verifyProductNameOnPage(
@@ -1214,19 +1368,19 @@ async function scrapeWithPage(page, targetSite, ean, siteSettings, sourceProduct
             }
         }
 
-        if (!state.onSearch) {
-            if (scrapeConfig.waitForSelector) {
-                try {
-                    await page.waitForSelector(scrapeConfig.waitForSelector, { timeout: 8000 });
-                } catch (_) {
-                    // continue
-                }
-            }
-            await sleep(1500);
-            state = await extractFromPage(page, ean, scrapeConfig);
+        // Only pay the extra settle time when the price is still missing.
+        if (!state.onSearch && !hasUsablePrice(state)) {
+            state = await pollForState(page, ean, scrapeConfig, {
+                maxWaitMs: Math.min(
+                    scrapeConfig.priceSettleMs,
+                    Math.max(0, siteDeadlineAt - Date.now())
+                ),
+                isReady: isProductPageReady
+            });
         }
 
         log('INFO', 'After product resolution', {
+            elapsedMs: Date.now() - startedAt,
             site: targetSite,
             siteLabel,
             ean,
@@ -1244,32 +1398,17 @@ async function scrapeWithPage(page, targetSite, ean, siteSettings, sourceProduct
         );
         let onProductPage = state.onProduct && !stillOnSearch;
 
-        if (onProductPage && scrapeConfig.navigation.verifyEanOnProductPage) {
-            const confirmed = await verifyEanOnPage(page, ean);
-            if (!confirmed) {
-                log('WARN', 'Product page rejected: EAN/barcode not found in page HTML', {
-                    siteLabel,
-                    ean,
-                    productUrl
-                });
-                onProductPage = false;
-            }
-        }
-
-        if (onProductPage && scrapeConfig.productNameVerification?.enabled
-            && !scrapeConfig.productNameVerification.trustEanMatch) {
-            const nameCheck = await verifyProductNameOnPage(
-                page, sourceProductName, scrapeConfig.productNameVerification
+        if (onProductPage) {
+            const identity = await confirmProductIdentity(
+                page, ean, sourceProductName, scrapeConfig, siteSettings
             );
-            if (!nameCheck.pass) {
-                log('WARN', 'Product page rejected: name similarity too low', {
+            if (!identity.ok) {
+                log('WARN', 'Product page rejected: identity mismatch', {
                     siteLabel,
                     ean,
                     productUrl,
-                    score: nameCheck.score,
-                    matchingTokens: nameCheck.matchingTokens,
-                    sourceName: nameCheck.sourceName,
-                    targetName: nameCheck.targetName
+                    via: identity.via,
+                    score: identity.score ?? null
                 });
                 onProductPage = false;
             }
@@ -1281,6 +1420,7 @@ async function scrapeWithPage(page, targetSite, ean, siteSettings, sourceProduct
             site: targetSite,
             siteLabel,
             ean,
+            elapsedMs: Date.now() - startedAt,
             onProductPage,
             hasPrice,
             price: state.price,
@@ -1296,6 +1436,145 @@ async function scrapeWithPage(page, targetSite, ean, siteSettings, sourceProduct
         productUrl: onProductPage ? productUrl : null,
         error: null
     };
+}
+
+async function probeWithPage(page, { url, siteSettings, titleSelectors }) {
+    const scrapeConfig = resolveScrapeConfig(siteSettings || {});
+    await preparePage(page, scrapeConfig);
+
+    let httpStatus = null;
+    let targetUrl = url;
+    try {
+        targetUrl = decodeURI(url);
+    } catch (_) {
+        targetUrl = url;
+    }
+
+    let ean = 'HEALTHCHECK';
+    try {
+        const parsed = new URL(targetUrl);
+        ean = parsed.searchParams.get('text')
+            || parsed.searchParams.get('q')
+            || parsed.searchParams.get('search')
+            || 'HEALTHCHECK';
+    } catch (_) { /* keep default */ }
+
+    const isSearchUrl = /\/search/i.test(targetUrl) || /[?&](text|q|search)=/i.test(targetUrl);
+
+    try {
+        const response = await page.goto(targetUrl, {
+            waitUntil: scrapeConfig.waitUntil,
+            timeout: 45000
+        });
+        httpStatus = response ? response.status() : null;
+    } catch (err) {
+        log('ERROR', 'Selector probe navigation failed', { url, error: err.message });
+        return {
+            ok: false,
+            httpStatus,
+            titleFound: false,
+            priceFound: false,
+            error: err.message
+        };
+    }
+
+    const waitSelector = isSearchUrl
+        ? scrapeConfig.searchWaitForSelector
+        : scrapeConfig.waitForSelector;
+    if (waitSelector) {
+        try {
+            await page.waitForSelector(waitSelector, {
+                timeout: scrapeConfig.searchWaitTimeout
+            });
+        } catch (_) {
+            log('WARN', 'Selector probe waitForSelector timed out', {
+                url: targetUrl,
+                selector: waitSelector
+            });
+        }
+    }
+    await sleep(scrapeConfig.renderDelay);
+
+    let state = await extractFromPage(page, ean, scrapeConfig);
+
+    if (state.onSearch || isSearchUrl) {
+        let productUrl = state.productLink;
+        if (!productUrl) {
+            const links = await collectProductLinks(page, scrapeConfig);
+            productUrl = links[0] || null;
+        }
+        if (productUrl && !productUrl.toLowerCase().startsWith('javascript:')) {
+            log('INFO', 'Selector probe following product link', { from: targetUrl, productUrl });
+            try {
+                const productResponse = await page.goto(productUrl, {
+                    waitUntil: scrapeConfig.waitUntil,
+                    timeout: 45000
+                });
+                httpStatus = productResponse ? productResponse.status() : httpStatus;
+            } catch (err) {
+                log('ERROR', 'Selector probe product navigation failed', {
+                    productUrl,
+                    error: err.message
+                });
+                return {
+                    ok: false,
+                    httpStatus,
+                    titleFound: false,
+                    priceFound: false,
+                    error: err.message
+                };
+            }
+            if (scrapeConfig.waitForSelector) {
+                try {
+                    await page.waitForSelector(scrapeConfig.waitForSelector, {
+                        timeout: scrapeConfig.searchWaitTimeout
+                    });
+                } catch (_) { /* extract anyway */ }
+            }
+            await sleep(scrapeConfig.renderDelay);
+            state = await extractFromPage(page, ean, scrapeConfig);
+        }
+    }
+
+    const title = await extractProductNameOnPage(
+        page,
+        titleSelectors || scrapeConfig.productNameVerification.productPageSelectors
+    );
+    const titleFound = Boolean(title && String(title).trim().length > 1);
+    const priceFound = Number.isFinite(state.price) && state.price > 0;
+    const ok = Boolean(titleFound && priceFound);
+
+    log(ok ? 'INFO' : 'WARN', 'Selector probe complete', {
+        url: targetUrl,
+        httpStatus,
+        titleFound,
+        priceFound,
+        price: state.price,
+        matchedSelector: state.selector,
+        onProduct: state.onProduct
+    });
+
+    return {
+        ok,
+        httpStatus,
+        titleFound,
+        title: title || null,
+        priceFound,
+        price: state.price || null,
+        matchedSelector: state.selector || null,
+        url: state.currentUrl || targetUrl,
+        onProduct: Boolean(state.onProduct)
+    };
+}
+
+async function executeProbe({ url, siteSettings, titleSelectors }) {
+    const cluster = await initCluster();
+    return cluster.execute({
+        mode: 'probe',
+        url,
+        siteSettings,
+        titleSelectors
+    });
 }
 
 async function executeScrape(targetSite, ean, siteSettings, sourceProductName = null) {
@@ -1348,6 +1627,31 @@ app.get('/health', (_req, res) => {
             maxConcurrency: MAX_CONCURRENCY
         }
     });
+});
+
+app.post('/probe', async (req, res) => {
+    const { url, siteSettings, titleSelectors } = req.body || {};
+    if (!url) {
+        return res.status(400).json({
+            ok: false,
+            error: 'url is required',
+            code: 'BAD_REQUEST'
+        });
+    }
+
+    try {
+        const result = await executeProbe({ url, siteSettings, titleSelectors });
+        res.json(result);
+    } catch (err) {
+        log('ERROR', 'Selector probe failed', { url, error: err.message, code: err.code });
+        res.status(500).json({
+            ok: false,
+            titleFound: false,
+            priceFound: false,
+            error: err.message || 'Probe failed',
+            code: err.code || 'PROBE_ERROR'
+        });
+    }
 });
 
 async function shutdownCluster() {
@@ -1435,4 +1739,11 @@ process.on('uncaughtException', (err) => {
 
 app.listen(PORT, () => {
     log('INFO', `Scraper microservice ready on port ${PORT}`);
+
+    // Launch Chrome up front so the first comparison does not pay for it.
+    initCluster().catch((err) => {
+        log('ERROR', 'Cluster warm-up failed — will retry on first request', {
+            error: err.message
+        });
+    });
 });

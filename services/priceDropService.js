@@ -97,6 +97,18 @@ async function processPriceDropAlerts(pool, {
                 productName || tracker.product_name || null
             ]
         );
+
+        // Move the baseline down to the price we just alerted on, otherwise the
+        // daily watch would re-report the same drop on every run. Guarded so two
+        // sites dropping in the same run settle on the lower of the two.
+        await pool.query(
+            `UPDATE user_tracker
+             SET baseline_price = $1, baseline_site_key = $2
+             WHERE id = $3
+               AND (baseline_price IS NULL OR baseline_price > $1)`,
+            [newPrice, siteKey, tracker.tracker_id]
+        );
+
         alertsCreated++;
     }
 
@@ -123,9 +135,29 @@ async function getUnreadAlerts(pool, installationId) {
     return rows;
 }
 
+async function markAlertsRead(pool, installationId, alertIds = null) {
+    const ids = Array.isArray(alertIds) && alertIds.length
+        ? alertIds.map(Number).filter(Number.isFinite)
+        : null;
+
+    const { rowCount } = await pool.query(
+        `UPDATE price_drop_alerts a
+         SET is_read = TRUE
+         FROM users u
+         WHERE a.user_id = u.id
+           AND u.installation_id = $1
+           AND a.is_read = FALSE
+           AND ($2::bigint[] IS NULL OR a.id = ANY($2::bigint[]))`,
+        [installationId, ids]
+    );
+
+    return { updated: rowCount };
+}
+
 module.exports = {
     getExistingOffer,
     getLowestActivePriceForEan,
     processPriceDropAlerts,
-    getUnreadAlerts
+    getUnreadAlerts,
+    markAlertsRead
 };
