@@ -1,1 +1,7 @@
 # Smart-Shopping-Extension
+The project is divided into two main parts: the Chrome Extension and the Node.js backend. On the extension side, content.js extracts the product EAN, price and product information from supported websites, popup.js displays the comparison results, background.js handles background operations and price-drop notifications, and config.js centralizes website-specific extraction rules. On the server side, server.js manages the main comparison flow, while the services, routes, middleware and data base folders separate business logic, API routes, caching, database access and product tracking.
+The main points are:
+•	EAN-based product identification: products are matched primarily by barcode rather than product name. Each website supports several extraction strategies, such as DOM lookup, script parsing, page scanning, URL detection and label-based detection.
+•	Cache and live comparison: fresh cached results are returned immediately, while missing results are fetched in parallel. Duplicate scans for the same product are prevented, and Server-Sent Events stream results progressively to the extension.
+•	SPA handling: content.js contains logic for dynamic websites where old product elements may remain in the DOM after navigation. The code prefers visible elements and detects stale product information to reduce incorrect comparisons.
+•	Price tracking and alerts: product prices are stored in the database and compared with previous values. Tracked products can trigger Chrome notifications when a price drop is detected.
